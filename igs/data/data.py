@@ -2,10 +2,11 @@ import os
 import cv2
 import random
 import json
+import re
 from dataclasses import dataclass, field
 from einops import rearrange
 import numpy as np
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 import imageio
 import torch
 import torch.nn as nn
@@ -85,7 +86,7 @@ class N3dDataset(Dataset):
         
 
 
-    def __getitem__(self, idx):
+    def __getitem__(self, idx, _retry=0):
         '''
         {
             "input_cur_images":[V_input,H,W]
@@ -98,6 +99,13 @@ class N3dDataset(Dataset):
         scene_name = self.items[idx]["scene_name"]
         cur_frame = self.items[idx]["cur_frame"]
         next_frame = self.items[idx]["next_frame"]
+
+        def _parse_frame_id(frame_name: str) -> int:
+            match = re.search(r"(\d+)$", frame_name)
+            return int(match.group(1)) if match else -1
+
+        cur_frame_id = _parse_frame_id(cur_frame)
+        next_frame_id = _parse_frame_id(next_frame)
         cur_frame_dir = os.path.join(self.cfg.root_dir, scene_name, cur_frame)
         next_frame_dir = os.path.join(self.cfg.root_dir, scene_name, next_frame)
 
@@ -152,9 +160,17 @@ class N3dDataset(Dataset):
             next_image_path = os.path.join(next_frame_dir, self.cfg.gs_mode,"train",f"ours_{self.cfg.iter}","gt", image_name_id+".png")
             depth_image_path = os.path.join(cur_frame_dir, self.cfg.gs_mode,"train",f"ours_{self.cfg.iter}","depth_expected_mm", image_name_id+".png")
 
-            cur_image = torch.from_numpy(np.array(Image.open(cur_image_path))/255.0).permute(2,0,1).to(torch.float)
-            next_image = torch.from_numpy(np.array(Image.open(next_image_path))/255.0).permute(2,0,1).to(torch.float)
-            depth_image = torch.from_numpy(np.array(Image.open(depth_image_path))/1000.0).to(torch.float)
+            try:
+                cur_image = torch.from_numpy(np.array(Image.open(cur_image_path))/255.0).permute(2,0,1).to(torch.float)
+                next_image = torch.from_numpy(np.array(Image.open(next_image_path))/255.0).permute(2,0,1).to(torch.float)
+                depth_image = torch.from_numpy(np.array(Image.open(depth_image_path))/1000.0).to(torch.float)
+            except (UnidentifiedImageError, OSError, ValueError) as e:
+                if _retry < 8:
+                    # Skip corrupted image triplets and retry with a nearby sample.
+                    new_idx = (idx + _retry + 1) % len(self.items)
+                    print(f"[WARN] skip unreadable sample idx={idx}, retry_idx={new_idx}: {e}")
+                    return self.__getitem__(new_idx, _retry=_retry + 1)
+                raise
 
             c2w = np.zeros((4, 4))
             c2w[:3,:3] = np.array(cameras_data[vid]["rotation"])
@@ -210,6 +226,9 @@ class N3dDataset(Dataset):
         output_height, output_width = next_images_input.shape[-2:]
         results["resolution"] = torch.tensor([output_height, output_width])
         results["idx"] = idx
+        results["scene_name"] = scene_name
+        results["cur_frame_id"] = cur_frame_id
+        results["next_frame_id"] = next_frame_id
 
         results["radius"] = radius
         results["translate"] = translate

@@ -12,7 +12,7 @@ data:
     input_height: 512
     input_width: 512
 
-    root_dir: "path to IGS_data"
+    root_dir: "/home/yswang/dlp/DL-Final-Project/IGS_data"
     num_input_views: 4
     num_output_views: 8
     gs_mode: "3dgs_rade"
@@ -66,6 +66,27 @@ opt:
   lambda_rgb: 1
   lambda_gstream: 0
   lambda_rigid: 0
+
+  ### Regularization implementation ###
+  lambda_trans: 0.01
+  trans_warmup_ratio: 0.2
+  trans_robust_eps: 1.0e-4
+  trans_norm_by_radius: false
+
+  enable_temporal_accel: false
+  lambda_temporal_accel: 0.0
+  temporal_accel_eps: 1.0e-4
+
+  enable_local_rigidity: false
+  lambda_local_rigidity: 0.0
+  rigidity_k: 8
+  rigidity_eps: 1.0e-4
+  rigidity_max_points: 2048
+
+  enable_rot_trans_consistency: false
+  lambda_rot_trans_consistency: 0.0
+  rot_trans_eps: 1.0e-4
+  rot_trans_max_points: 4096
 
   debug: false
 

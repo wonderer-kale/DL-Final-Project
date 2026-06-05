@@ -8,7 +8,7 @@ data:
     input_height: 512
     input_width: 512
 
-    root_dir: "YOUR ROOT DIR"
+    root_dir: "/home/yswang/dlp/DL-Final-Project/release"
 
     gs_mode: "start_gs"
     # gs_mode: "start_gs"
@@ -17,7 +17,7 @@ data:
     scene_type: "n3d"
     need_rays: True
     max_sh_degree: 3
-    start_gs_path: "${data.data.root_dir}/sear_steak/colmap_0/${data.data.gs_mode}/point_cloud/${data.data.iter}_compress/point_cloud.ply"
+    start_gs_path: "${data.data.root_dir}/sear_steak/colmap_0/${data.data.gs_mode}/point_cloud/iteration_${data.data.iter}/point_cloud.ply"
 
 opt:
   lambda_lpips: 0

@@ -10,6 +10,7 @@ import random
 import numpy as np
 import torch
 from accelerate import Accelerator, DistributedDataParallelKwargs
+import accelerate.accelerator as accelerate_accelerator
 from safetensors.torch import load_file
 from torch.utils.data import DataLoader
 from igs.IGS import IGS
@@ -24,7 +25,7 @@ from torch.utils.tensorboard import SummaryWriter
 from einops import rearrange
 import cv2
 from igs.utils.loss_utils import l1_loss, ssim, quaternion_loss
-from igs.utils.general_utils import visualize_flow, build_rotation
+from igs.utils.general_utils import visualize_flow, build_rotation, quaternion_to_rotation_vector
 import torch.nn as nn
 import igs
 from icecream import ic
@@ -33,11 +34,228 @@ from kiui.lpips import LPIPS
 from torchvision.utils import flow_to_image
 from torch_cluster import fps, knn
 
+# Suppress Accelerate's kernel-version warning on managed hosts where kernel upgrade is not feasible.
+accelerate_accelerator.check_os_kernel = lambda: None
+
+
+# ### Regularization implementation ###
+def compute_translation_regularization(
+    gs_list,
+    trans_robust_eps: float = 1e-4,
+    trans_norm_by_radius: bool = False,
+    radii: Optional[torch.Tensor] = None,
+):
+    """Compute robust translation regularization from per-Gaussian displacement.
+
+    gs_list: list of per-batch GaussianModel returned by renderer via out["3dgs"].
+    """
+    loss_sum = None
+    valid = 0
+
+    for b, gs in enumerate(gs_list):
+        dmu = gs.resi_xyz
+        if dmu is None or dmu.numel() == 0:
+            continue
+
+        # Charbonnier on displacement magnitude: sqrt(||dmu||^2 + eps^2)
+        mag = torch.sqrt((dmu ** 2).sum(dim=-1) + trans_robust_eps ** 2)
+
+        if trans_norm_by_radius and radii is not None:
+            radius = radii[b].to(mag)
+            mag = mag / (radius + 1e-6)
+
+        cur = mag.mean()
+        loss_sum = cur if loss_sum is None else (loss_sum + cur)
+        valid += 1
+
+    if valid == 0:
+        # Keep graph/type/device consistent when no valid residual exists.
+        if len(gs_list) > 0:
+            return gs_list[0].xyz.new_tensor(0.0)
+        return torch.tensor(0.0)
+
+    return loss_sum / valid
+
+
+# ### Regularization implementation ###
+def get_trans_warmup_scale(step_ratio: float, warmup_ratio: float) -> float:
+    if warmup_ratio <= 0:
+        return 1.0
+    if step_ratio <= 0:
+        return 0.0
+    if step_ratio >= warmup_ratio:
+        return 1.0
+    return step_ratio / warmup_ratio
+
+
+def compute_temporal_acceleration_regularization(
+    gs_list,
+    scene_names,
+    cur_frame_ids,
+    next_frame_ids,
+    temporal_motion_cache: Dict[Tuple[str, int, int], torch.Tensor],
+    temporal_accel_eps: float = 1e-4,
+):
+    """Penalize change of frame-pair mean motion between adjacent temporal pairs.
+
+    For pair (t -> t+delta), this compares current mean translation to cached
+    mean translation from pair (t-delta -> t) when available.
+    """
+    loss_sum = None
+    valid = 0
+
+    if scene_names is None or cur_frame_ids is None or next_frame_ids is None:
+        if len(gs_list) > 0:
+            return gs_list[0].xyz.new_tensor(0.0)
+        return torch.tensor(0.0)
+
+    for b, gs in enumerate(gs_list):
+        dmu = gs.resi_xyz
+        if dmu is None or dmu.numel() == 0:
+            continue
+
+        if b >= len(scene_names):
+            continue
+
+        scene_name = str(scene_names[b])
+        cur_id = int(cur_frame_ids[b].item() if torch.is_tensor(cur_frame_ids[b]) else cur_frame_ids[b])
+        next_id = int(next_frame_ids[b].item() if torch.is_tensor(next_frame_ids[b]) else next_frame_ids[b])
+
+        if cur_id < 0 or next_id < 0:
+            continue
+
+        mean_motion = dmu.mean(dim=0)
+        delta = next_id - cur_id
+        prev_key = (scene_name, cur_id - delta, cur_id)
+
+        if prev_key in temporal_motion_cache:
+            prev_motion = temporal_motion_cache[prev_key].to(mean_motion)
+            diff = mean_motion - prev_motion
+            cur_loss = torch.sqrt((diff ** 2).sum() + temporal_accel_eps ** 2)
+            loss_sum = cur_loss if loss_sum is None else (loss_sum + cur_loss)
+            valid += 1
+
+        cur_key = (scene_name, cur_id, next_id)
+        temporal_motion_cache[cur_key] = mean_motion.detach().cpu()
+
+    if valid == 0:
+        if len(gs_list) > 0:
+            return gs_list[0].xyz.new_tensor(0.0)
+        return torch.tensor(0.0)
+
+    return loss_sum / valid
+
+
+def compute_local_rigidity_regularization(
+    gs_list,
+    rigidity_k: int = 8,
+    rigidity_eps: float = 1e-4,
+    rigidity_max_points: int = 2048,
+):
+    """Preserve local pairwise distances before/after deformation."""
+    loss_sum = None
+    valid = 0
+
+    for gs in gs_list:
+        dmu = gs.resi_xyz
+        xyz = gs.xyz
+        if dmu is None or xyz is None or dmu.numel() == 0:
+            continue
+
+        xyz_prev = xyz - dmu
+        xyz_cur = xyz
+        n_points = xyz_prev.shape[0]
+        if n_points <= rigidity_k:
+            continue
+
+        if n_points > rigidity_max_points:
+            keep = torch.randperm(n_points, device=xyz_prev.device)[:rigidity_max_points]
+            xyz_prev = xyz_prev[keep]
+            xyz_cur = xyz_cur[keep]
+
+        dist_prev = torch.cdist(xyz_prev, xyz_prev)
+        knn_idx = dist_prev.topk(k=rigidity_k + 1, largest=False).indices[:, 1:]
+
+        d_prev = torch.gather(dist_prev, 1, knn_idx)
+        d_cur = torch.gather(torch.cdist(xyz_cur, xyz_cur), 1, knn_idx)
+
+        cur_loss = torch.sqrt((d_cur - d_prev) ** 2 + rigidity_eps ** 2).mean()
+        loss_sum = cur_loss if loss_sum is None else (loss_sum + cur_loss)
+        valid += 1
+
+    if valid == 0:
+        if len(gs_list) > 0:
+            return gs_list[0].xyz.new_tensor(0.0)
+        return torch.tensor(0.0)
+
+    return loss_sum / valid
+
+
+def compute_rot_trans_consistency_regularization(
+    gs_list,
+    rot_trans_eps: float = 1e-4,
+    rot_trans_max_points: int = 4096,
+):
+    """Couple residual rotation and translation with a rigid-motion proxy."""
+    loss_sum = None
+    valid = 0
+
+    for gs in gs_list:
+        dmu = gs.resi_xyz
+        drot = gs.resi_rotation
+        xyz = gs.xyz
+        if dmu is None or drot is None or xyz is None or dmu.numel() == 0 or drot.numel() == 0:
+            continue
+
+        n_points = xyz.shape[0]
+        if n_points == 0:
+            continue
+
+        if n_points > rot_trans_max_points:
+            keep = torch.randperm(n_points, device=xyz.device)[:rot_trans_max_points]
+        else:
+            keep = torch.arange(n_points, device=xyz.device)
+
+        dmu_sel = dmu[keep]
+        xyz_prev = xyz[keep] - dmu_sel
+        drot_sel = F.normalize(drot[keep], dim=-1)
+
+        # Convert quaternion residual into a local angular displacement vector.
+        omega = quaternion_to_rotation_vector(drot_sel)
+        xyz_centered = xyz_prev - xyz_prev.mean(dim=0, keepdim=True)
+        dmu_rigid = torch.cross(omega, xyz_centered, dim=-1)
+
+        diff = dmu_sel - dmu_rigid
+        cur_loss = torch.sqrt((diff ** 2).sum(dim=-1) + rot_trans_eps ** 2).mean()
+        loss_sum = cur_loss if loss_sum is None else (loss_sum + cur_loss)
+        valid += 1
+
+    if valid == 0:
+        if len(gs_list) > 0:
+            return gs_list[0].xyz.new_tensor(0.0)
+        return torch.tensor(0.0)
+
+    return loss_sum / valid
+
 def saveRuntimeCode(dst: str) -> None:
     if os.path.exists(dst):
         print("backup path exists, failed")
         return
-    additionalIgnorePatterns = ['.git', '.gitignore']
+    additionalIgnorePatterns = [
+        '.git',
+        '.gitignore',
+        'IGS_data',
+        'igs_data',
+        'IGS_data*',
+        'igs_data*',
+        'logs',
+        'release',
+        'tensorboard_logs',
+        'AGMnet_train_log',
+        'agmnet_training_log',
+        '.venv',
+        '__MACOSX',
+    ]
     ignorePatterns = set()
     ROOT = '.'
     with open(os.path.join(ROOT, '.gitignore')) as gitIgnoreFile:
@@ -54,9 +272,12 @@ def saveRuntimeCode(dst: str) -> None:
 
     log_dir = pathlib.Path(__file__).parent.resolve()
 
-    shutil.copytree(log_dir, dst, ignore=shutil.ignore_patterns(*ignorePatterns),dirs_exist_ok=True)
-    
-    print('Backup Finished!')
+    try:
+        shutil.copytree(log_dir, dst, ignore=shutil.ignore_patterns(*ignorePatterns),dirs_exist_ok=True)
+        print('Backup Finished!')
+    except Exception as e:
+        # Do not block training on best-effort backup failures (e.g. low disk space).
+        print(f'[WARN] Runtime backup failed, continue training without backup: {e}')
 
 
 @dataclass
@@ -94,6 +315,27 @@ class OptConfig:
     lambda_rgb : float = 1
     lambda_gstream: float = 0
     lambda_rigid: float = 0.1
+
+    # ### Regularization implementation ###
+    lambda_trans: float = 0.0
+    trans_warmup_ratio: float = 0.2
+    trans_robust_eps: float = 1e-4
+    trans_norm_by_radius: bool = False
+
+    enable_temporal_accel: bool = False
+    lambda_temporal_accel: float = 0.0
+    temporal_accel_eps: float = 1e-4
+
+    enable_local_rigidity: bool = False
+    lambda_local_rigidity: float = 0.0
+    rigidity_k: int = 8
+    rigidity_eps: float = 1e-4
+    rigidity_max_points: int = 2048
+
+    enable_rot_trans_consistency: bool = False
+    lambda_rot_trans_consistency: float = 0.0
+    rot_trans_eps: float = 1e-4
+    rot_trans_max_points: int = 4096
 
     gradient_clip: float = 1.0
 
@@ -218,12 +460,15 @@ def main(cfg, accelerator):
         lpips_loss = accelerator.prepare(lpips_loss)
         lpips_loss.requires_grad_(False)
 
+    temporal_motion_cache: Dict[Tuple[str, int, int], torch.Tensor] = {}
+
    
     for epoch in range(start_epoch, opt.num_epochs):
         # train
         model.train()
         total_loss = 0
         total_psnr = 0
+        epoch_loss_terms = {}
         progress_bar = tqdm(train_dataloader, desc=f"Epoch {epoch}", disable=not accelerator.is_local_main_process)
         
         for i, data in enumerate(train_dataloader):
@@ -273,6 +518,66 @@ def main(cfg, accelerator):
                     ).mean()
                     out['loss_lpips'] = loss_lpips.item()
                     loss = loss + opt.lambda_lpips * loss_lpips
+
+                reg_scale = get_trans_warmup_scale(step_ratio, opt.trans_warmup_ratio)
+
+                # ### Regularization implementation ###
+                if opt.lambda_trans > 0:
+                    loss_trans = compute_translation_regularization(
+                        out["3dgs"],
+                        trans_robust_eps=opt.trans_robust_eps,
+                        trans_norm_by_radius=opt.trans_norm_by_radius,
+                        radii=data.get("radius", None),
+                    )
+                    out["loss_trans"] = loss_trans.item()
+                    out["loss_trans_weight"] = opt.lambda_trans * reg_scale
+                    out["loss_trans_contrib"] = out["loss_trans"] * out["loss_trans_weight"]
+                    loss = loss + out["loss_trans_contrib"]
+
+                if opt.enable_temporal_accel and opt.lambda_temporal_accel > 0:
+                    loss_temporal_accel = compute_temporal_acceleration_regularization(
+                        out["3dgs"],
+                        scene_names=data.get("scene_name", None),
+                        cur_frame_ids=data.get("cur_frame_id", None),
+                        next_frame_ids=data.get("next_frame_id", None),
+                        temporal_motion_cache=temporal_motion_cache,
+                        temporal_accel_eps=opt.temporal_accel_eps,
+                    )
+                    out["loss_temporal_accel"] = loss_temporal_accel.item()
+                    out["loss_temporal_accel_weight"] = opt.lambda_temporal_accel * reg_scale
+                    out["loss_temporal_accel_contrib"] = (
+                        out["loss_temporal_accel"] * out["loss_temporal_accel_weight"]
+                    )
+                    loss = loss + out["loss_temporal_accel_contrib"]
+
+                if opt.enable_local_rigidity and opt.lambda_local_rigidity > 0:
+                    loss_local_rigidity = compute_local_rigidity_regularization(
+                        out["3dgs"],
+                        rigidity_k=opt.rigidity_k,
+                        rigidity_eps=opt.rigidity_eps,
+                        rigidity_max_points=opt.rigidity_max_points,
+                    )
+                    out["loss_local_rigidity"] = loss_local_rigidity.item()
+                    out["loss_local_rigidity_weight"] = opt.lambda_local_rigidity * reg_scale
+                    out["loss_local_rigidity_contrib"] = (
+                        out["loss_local_rigidity"] * out["loss_local_rigidity_weight"]
+                    )
+                    loss = loss + out["loss_local_rigidity_contrib"]
+
+                if opt.enable_rot_trans_consistency and opt.lambda_rot_trans_consistency > 0:
+                    loss_rot_trans_consistency = compute_rot_trans_consistency_regularization(
+                        out["3dgs"],
+                        rot_trans_eps=opt.rot_trans_eps,
+                        rot_trans_max_points=opt.rot_trans_max_points,
+                    )
+                    out["loss_rot_trans_consistency"] = loss_rot_trans_consistency.item()
+                    out["loss_rot_trans_consistency_weight"] = (
+                        opt.lambda_rot_trans_consistency * reg_scale
+                    )
+                    out["loss_rot_trans_consistency_contrib"] = (
+                        out["loss_rot_trans_consistency"] * out["loss_rot_trans_consistency_weight"]
+                    )
+                    loss = loss + out["loss_rot_trans_consistency_contrib"]
                 
 
                 try:
@@ -299,6 +604,11 @@ def main(cfg, accelerator):
                 total_loss += loss.detach()
                 total_psnr += psnr.detach()
 
+                for key, value in out.items():
+                    if "loss" not in key:
+                        continue
+                    epoch_loss_terms[key] = epoch_loss_terms.get(key, 0.0) + float(value)
+
             if accelerator.is_main_process:
 
                 with torch.no_grad():
@@ -319,7 +629,11 @@ def main(cfg, accelerator):
                         print(f"[INFO] {i}/{len(train_dataloader)} mem: {(mem_total-mem_free)/1024**3:.2f}/{mem_total/1024**3:.2f}G lr: {scheduler.get_last_lr()[0]:.7f} step_ratio: {step_ratio:.4f} loss: {loss.item():.6f}", loss_output)
 
                         if writer is not None:
-                            writer.add_scalar("train_loss", loss.item(), epoch*len(train_dataloader)+i) #日志中记录x在第step i 的值
+                            global_step = epoch * len(train_dataloader) + i
+                            writer.add_scalar("train/loss_total", loss.item(), global_step) #日志中记录x在第step i 的值
+                            writer.add_scalar("train_loss", loss.item(), global_step) # backward compatibility
+                            for key, value in loss_dict.items():
+                                writer.add_scalar(f"train/{key}", value, global_step)
             
                     # save log images
                     # if i % 500 == 0:
@@ -357,12 +671,13 @@ def main(cfg, accelerator):
             total_psnr /= len(train_dataloader)
             accelerator.print(f"[train] epoch: {epoch} loss: {total_loss.item():.6f} psnr: {total_psnr.item():.4f}")
             if writer is not None:
-                writer.add_scalar("total_loss", total_loss.item(), epoch) #日志中记录x在第step i 的值
-                writer.add_scalar("total_psnr", total_psnr.item(), epoch) #日志中记录x在第step i 的值
-                
-                for k,v in out.items():
-                     if "loss" in k:
-                        writer.add_scalar("k", v, epoch)
+                writer.add_scalar("train_epoch/loss_total", total_loss.item(), epoch) #日志中记录x在第step i 的值
+                writer.add_scalar("total_loss", total_loss.item(), epoch) # backward compatibility
+                writer.add_scalar("train_epoch/psnr", total_psnr.item(), epoch) #日志中记录x在第step i 的值
+                writer.add_scalar("total_psnr", total_psnr.item(), epoch) # backward compatibility
+
+                for key, value in epoch_loss_terms.items():
+                    writer.add_scalar(f"train_epoch/{key}", value / len(train_dataloader), epoch)
         # checkpoint
         # if epoch % 10 == 0 or epoch == opt.num_epochs - 1:
         accelerator.wait_for_everyone()
