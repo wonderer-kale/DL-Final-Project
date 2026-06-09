@@ -146,51 +146,6 @@ def compute_temporal_acceleration_regularization(
     return loss_sum / valid
 
 
-def compute_local_rigidity_regularization(
-    gs_list,
-    rigidity_k: int = 8,
-    rigidity_eps: float = 1e-4,
-    rigidity_max_points: int = 2048,
-):
-    """Preserve local pairwise distances before/after deformation."""
-    loss_sum = None
-    valid = 0
-
-    for gs in gs_list:
-        dmu = gs.resi_xyz
-        xyz = gs.xyz
-        if dmu is None or xyz is None or dmu.numel() == 0:
-            continue
-
-        xyz_prev = xyz - dmu
-        xyz_cur = xyz
-        n_points = xyz_prev.shape[0]
-        if n_points <= rigidity_k:
-            continue
-
-        if n_points > rigidity_max_points:
-            keep = torch.randperm(n_points, device=xyz_prev.device)[:rigidity_max_points]
-            xyz_prev = xyz_prev[keep]
-            xyz_cur = xyz_cur[keep]
-
-        dist_prev = torch.cdist(xyz_prev, xyz_prev)
-        knn_idx = dist_prev.topk(k=rigidity_k + 1, largest=False).indices[:, 1:]
-
-        d_prev = torch.gather(dist_prev, 1, knn_idx)
-        d_cur = torch.gather(torch.cdist(xyz_cur, xyz_cur), 1, knn_idx)
-
-        cur_loss = torch.sqrt((d_cur - d_prev) ** 2 + rigidity_eps ** 2).mean()
-        loss_sum = cur_loss if loss_sum is None else (loss_sum + cur_loss)
-        valid += 1
-
-    if valid == 0:
-        if len(gs_list) > 0:
-            return gs_list[0].xyz.new_tensor(0.0)
-        return torch.tensor(0.0)
-
-    return loss_sum / valid
-
-
 def compute_rot_trans_consistency_regularization(
     gs_list,
     rot_trans_eps: float = 1e-4,
@@ -207,9 +162,19 @@ def compute_rot_trans_consistency_regularization(
         if dmu is None or drot is None or xyz is None or dmu.numel() == 0 or drot.numel() == 0:
             continue
 
-        n_points = xyz.shape[0]
-        if n_points == 0:
+        if dmu.ndim != 2 or drot.ndim != 2 or xyz.ndim != 2:
             continue
+        if dmu.shape[-1] != 3 or xyz.shape[-1] != 3 or drot.shape[-1] != 4:
+            continue
+
+        # Some scenes can expose mismatched residual lengths; truncate to shared prefix.
+        n_points = min(int(xyz.shape[0]), int(dmu.shape[0]), int(drot.shape[0]))
+        if n_points <= 0:
+            continue
+
+        xyz = xyz[:n_points]
+        dmu = dmu[:n_points]
+        drot = drot[:n_points]
 
         if n_points > rot_trans_max_points:
             keep = torch.randperm(n_points, device=xyz.device)[:rot_trans_max_points]
@@ -236,6 +201,49 @@ def compute_rot_trans_consistency_regularization(
         return torch.tensor(0.0)
 
     return loss_sum / valid
+
+
+def select_grad_monitor_params(
+    model: torch.nn.Module,
+    name_filters: Optional[List[str]] = None,
+):
+    """Select trainable parameters whose names contain any token in name_filters."""
+    named_params = []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if name_filters and len(name_filters) > 0:
+            if not any(token in name for token in name_filters):
+                continue
+        named_params.append((name, param))
+    return named_params
+
+
+def compute_term_grad_norm(
+    term_loss: torch.Tensor,
+    named_params: List[Tuple[str, torch.nn.Parameter]],
+) -> float:
+    """Compute L2 norm of gradients induced by a single term loss on selected params."""
+    if term_loss is None or len(named_params) == 0:
+        return 0.0
+
+    grads = torch.autograd.grad(
+        term_loss,
+        [p for _, p in named_params],
+        retain_graph=True,
+        allow_unused=True,
+    )
+
+    total_sq = None
+    for g in grads:
+        if g is None:
+            continue
+        cur_sq = (g.detach().float() ** 2).sum()
+        total_sq = cur_sq if total_sq is None else (total_sq + cur_sq)
+
+    if total_sq is None:
+        return 0.0
+    return torch.sqrt(total_sq).item()
 
 def saveRuntimeCode(dst: str) -> None:
     if os.path.exists(dst):
@@ -317,25 +325,25 @@ class OptConfig:
     lambda_rigid: float = 0.1
 
     # ### Regularization implementation ###
-    lambda_trans: float = 0.0
+    lambda_trans: float = 0.02
     trans_warmup_ratio: float = 0.2
     trans_robust_eps: float = 1e-4
     trans_norm_by_radius: bool = False
 
     enable_temporal_accel: bool = False
-    lambda_temporal_accel: float = 0.0
+    lambda_temporal_accel: float = 0.04
     temporal_accel_eps: float = 1e-4
 
-    enable_local_rigidity: bool = False
-    lambda_local_rigidity: float = 0.0
-    rigidity_k: int = 8
-    rigidity_eps: float = 1e-4
-    rigidity_max_points: int = 2048
-
     enable_rot_trans_consistency: bool = False
-    lambda_rot_trans_consistency: float = 0.0
+    lambda_rot_trans_consistency: float = 0.01
     rot_trans_eps: float = 1e-4
     rot_trans_max_points: int = 4096
+
+    grad_monitor_enabled: bool = False
+    grad_monitor_interval: int = 200
+    grad_monitor_name_filters: List[str] = field(
+        default_factory=lambda: ["transformer", "triplane_encoder", "render"]
+    )
 
     gradient_clip: float = 1.0
 
@@ -529,10 +537,13 @@ def main(cfg, accelerator):
                         trans_norm_by_radius=opt.trans_norm_by_radius,
                         radii=data.get("radius", None),
                     )
+                    loss_trans_weight = opt.lambda_trans * reg_scale
+                    loss_trans_contrib = loss_trans * loss_trans_weight
+                    # Keep tensor contribution in-graph for backward; store scalar values for logging.
+                    loss = loss + loss_trans_contrib
                     out["loss_trans"] = loss_trans.item()
-                    out["loss_trans_weight"] = opt.lambda_trans * reg_scale
-                    out["loss_trans_contrib"] = out["loss_trans"] * out["loss_trans_weight"]
-                    loss = loss + out["loss_trans_contrib"]
+                    out["loss_trans_weight"] = float(loss_trans_weight)
+                    out["loss_trans_contrib"] = loss_trans_contrib.item()
 
                 if opt.enable_temporal_accel and opt.lambda_temporal_accel > 0:
                     loss_temporal_accel = compute_temporal_acceleration_regularization(
@@ -543,26 +554,14 @@ def main(cfg, accelerator):
                         temporal_motion_cache=temporal_motion_cache,
                         temporal_accel_eps=opt.temporal_accel_eps,
                     )
+                    loss_temporal_accel_weight = opt.lambda_temporal_accel * reg_scale
+                    loss_temporal_accel_contrib = (
+                        loss_temporal_accel * loss_temporal_accel_weight
+                    )
+                    loss = loss + loss_temporal_accel_contrib
                     out["loss_temporal_accel"] = loss_temporal_accel.item()
-                    out["loss_temporal_accel_weight"] = opt.lambda_temporal_accel * reg_scale
-                    out["loss_temporal_accel_contrib"] = (
-                        out["loss_temporal_accel"] * out["loss_temporal_accel_weight"]
-                    )
-                    loss = loss + out["loss_temporal_accel_contrib"]
-
-                if opt.enable_local_rigidity and opt.lambda_local_rigidity > 0:
-                    loss_local_rigidity = compute_local_rigidity_regularization(
-                        out["3dgs"],
-                        rigidity_k=opt.rigidity_k,
-                        rigidity_eps=opt.rigidity_eps,
-                        rigidity_max_points=opt.rigidity_max_points,
-                    )
-                    out["loss_local_rigidity"] = loss_local_rigidity.item()
-                    out["loss_local_rigidity_weight"] = opt.lambda_local_rigidity * reg_scale
-                    out["loss_local_rigidity_contrib"] = (
-                        out["loss_local_rigidity"] * out["loss_local_rigidity_weight"]
-                    )
-                    loss = loss + out["loss_local_rigidity_contrib"]
+                    out["loss_temporal_accel_weight"] = float(loss_temporal_accel_weight)
+                    out["loss_temporal_accel_contrib"] = loss_temporal_accel_contrib.item()
 
                 if opt.enable_rot_trans_consistency and opt.lambda_rot_trans_consistency > 0:
                     loss_rot_trans_consistency = compute_rot_trans_consistency_regularization(
@@ -570,14 +569,20 @@ def main(cfg, accelerator):
                         rot_trans_eps=opt.rot_trans_eps,
                         rot_trans_max_points=opt.rot_trans_max_points,
                     )
-                    out["loss_rot_trans_consistency"] = loss_rot_trans_consistency.item()
-                    out["loss_rot_trans_consistency_weight"] = (
+                    loss_rot_trans_consistency_weight = (
                         opt.lambda_rot_trans_consistency * reg_scale
                     )
-                    out["loss_rot_trans_consistency_contrib"] = (
-                        out["loss_rot_trans_consistency"] * out["loss_rot_trans_consistency_weight"]
+                    loss_rot_trans_consistency_contrib = (
+                        loss_rot_trans_consistency * loss_rot_trans_consistency_weight
                     )
-                    loss = loss + out["loss_rot_trans_consistency_contrib"]
+                    loss = loss + loss_rot_trans_consistency_contrib
+                    out["loss_rot_trans_consistency"] = loss_rot_trans_consistency.item()
+                    out["loss_rot_trans_consistency_weight"] = float(
+                        loss_rot_trans_consistency_weight
+                    )
+                    out["loss_rot_trans_consistency_contrib"] = (
+                        loss_rot_trans_consistency_contrib.item()
+                    )
                 
 
                 try:

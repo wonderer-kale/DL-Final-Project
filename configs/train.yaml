@@ -45,7 +45,7 @@ opt:
   lr:  4e-4
   num_workers: 4
   batch_size: 4
-  num_epochs: 30
+  num_epochs: 20
   workspace: 'logs/${opt.project}/${opt.exp_name}'
 
   # workspace: '/workspace'
@@ -68,25 +68,23 @@ opt:
   lambda_rigid: 0
 
   ### Regularization implementation ###
-  lambda_trans: 0.01
+  lambda_trans: 0.02
   trans_warmup_ratio: 0.2
   trans_robust_eps: 1.0e-4
   trans_norm_by_radius: false
 
   enable_temporal_accel: false
-  lambda_temporal_accel: 0.0
+  lambda_temporal_accel: 0.02
   temporal_accel_eps: 1.0e-4
 
-  enable_local_rigidity: false
-  lambda_local_rigidity: 0.0
-  rigidity_k: 8
-  rigidity_eps: 1.0e-4
-  rigidity_max_points: 2048
-
   enable_rot_trans_consistency: false
-  lambda_rot_trans_consistency: 0.0
+  lambda_rot_trans_consistency: 0.01
   rot_trans_eps: 1.0e-4
   rot_trans_max_points: 4096
+
+  grad_monitor_enabled: false
+  grad_monitor_interval: 200
+  grad_monitor_name_filters: ["transformer", "triplane_encoder", "render"]
 
   debug: false
 
