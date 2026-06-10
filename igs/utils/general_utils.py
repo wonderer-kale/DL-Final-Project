@@ -173,7 +173,6 @@ def getNerfppNorm(cam_centers):
 
     return {"translate": translate, "radius": radius}
 
-@torch.compile()
 def quaternion_multiply(a, b):
     """
     Multiply two sets of quaternions.
@@ -186,8 +185,10 @@ def quaternion_multiply(a, b):
     Tensor: A tensor containing the product of the input quaternions, shape = [N, 4]
     """
     assert a.shape[0] == b.shape[0]
-    a_norm=torch.nn.functional.normalize(a)
-    b_norm=torch.nn.functional.normalize(b)
+    a = torch.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
+    b = torch.nan_to_num(b, nan=0.0, posinf=0.0, neginf=0.0)
+    a_norm = torch.nn.functional.normalize(a, dim=-1, eps=1e-8)
+    b_norm = torch.nn.functional.normalize(b, dim=-1, eps=1e-8)
     # print("nor a", a[0])
     # print("nor b", b[0])
     w1, x1, y1, z1 = a_norm[:, 0], a_norm[:, 1], a_norm[:, 2], a_norm[:, 3]
@@ -203,16 +204,22 @@ def quaternion_multiply(a, b):
 def quaternion_to_rotation_vector(q):
     """ 将四元数转换为旋转向量 """
     q = q.to(torch.float32)
-    q = torch.nn.functional.normalize(q)
-    w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
-    theta = 2 * torch.acos(w)
-    mask = theta != 0  # 创建一个掩码，用于处理 theta 为 0 的情况
-    r = torch.zeros_like(q[:, 1:])
-    # print(r.dtype, q.dtype, theta.dtype)
-    with torch.autocast(device_type=q.device.type, dtype=torch.float32):
-        r[mask] = (theta[mask] / torch.sin(theta[mask] / 2)).unsqueeze(1) * q[mask, 1:]
-    # print(q, theta, r)
-    return r
+    q = torch.nan_to_num(q, nan=0.0, posinf=0.0, neginf=0.0)
+    q = torch.nn.functional.normalize(q, dim=-1, eps=1e-8)
+
+    w = torch.clamp(q[:, 0], min=-1.0 + 1e-7, max=1.0 - 1e-7)
+    v = q[:, 1:]
+    v_norm = torch.linalg.vector_norm(v, dim=-1, keepdim=True)
+
+    # Stable log-map: angle = 2 * atan2(||v||, w), axis = v / ||v||.
+    angle = 2.0 * torch.atan2(v_norm.squeeze(-1), w)
+    axis = v / torch.clamp(v_norm, min=1e-8)
+    r = axis * angle.unsqueeze(-1)
+
+    near_zero = v_norm.squeeze(-1) < 1e-8
+    if near_zero.any():
+        r[near_zero] = 0.0
+    return torch.nan_to_num(r, nan=0.0, posinf=0.0, neginf=0.0)
 
 def rotation_vector_to_quaternion(r):
     """ 将旋转向量转换为四元数 """

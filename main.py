@@ -57,14 +57,28 @@ def compute_translation_regularization(
         if dmu is None or dmu.numel() == 0:
             continue
 
+        if dmu.ndim != 2 or dmu.shape[-1] != 3:
+            continue
+
+        finite_mask = torch.isfinite(dmu).all(dim=-1)
+        if not finite_mask.any():
+            continue
+        dmu = dmu[finite_mask]
+
         # Charbonnier on displacement magnitude: sqrt(||dmu||^2 + eps^2)
         mag = torch.sqrt((dmu ** 2).sum(dim=-1) + trans_robust_eps ** 2)
+        mag = torch.nan_to_num(mag, nan=0.0, posinf=1e6, neginf=0.0)
 
         if trans_norm_by_radius and radii is not None:
             radius = radii[b].to(mag)
+            if radius.ndim > 0 and radius.shape[0] == finite_mask.shape[0]:
+                radius = radius[finite_mask]
             mag = mag / (radius + 1e-6)
+            mag = torch.nan_to_num(mag, nan=0.0, posinf=1e6, neginf=0.0)
 
         cur = mag.mean()
+        if not torch.isfinite(cur):
+            continue
         loss_sum = cur if loss_sum is None else (loss_sum + cur)
         valid += 1
 
@@ -114,6 +128,14 @@ def compute_temporal_acceleration_regularization(
         if dmu is None or dmu.numel() == 0:
             continue
 
+        if dmu.ndim != 2 or dmu.shape[-1] != 3:
+            continue
+
+        finite_mask = torch.isfinite(dmu).all(dim=-1)
+        if not finite_mask.any():
+            continue
+        dmu = dmu[finite_mask]
+
         if b >= len(scene_names):
             continue
 
@@ -125,13 +147,19 @@ def compute_temporal_acceleration_regularization(
             continue
 
         mean_motion = dmu.mean(dim=0)
+        if not torch.isfinite(mean_motion).all():
+            continue
         delta = next_id - cur_id
         prev_key = (scene_name, cur_id - delta, cur_id)
 
         if prev_key in temporal_motion_cache:
             prev_motion = temporal_motion_cache[prev_key].to(mean_motion)
             diff = mean_motion - prev_motion
+            if not torch.isfinite(diff).all():
+                continue
             cur_loss = torch.sqrt((diff ** 2).sum() + temporal_accel_eps ** 2)
+            if not torch.isfinite(cur_loss):
+                continue
             loss_sum = cur_loss if loss_sum is None else (loss_sum + cur_loss)
             valid += 1
 
@@ -176,6 +204,20 @@ def compute_rot_trans_consistency_regularization(
         dmu = dmu[:n_points]
         drot = drot[:n_points]
 
+        finite_mask = (
+            torch.isfinite(xyz).all(dim=-1)
+            & torch.isfinite(dmu).all(dim=-1)
+            & torch.isfinite(drot).all(dim=-1)
+        )
+        if not finite_mask.any():
+            continue
+        xyz = xyz[finite_mask]
+        dmu = dmu[finite_mask]
+        drot = drot[finite_mask]
+        n_points = int(xyz.shape[0])
+        if n_points <= 0:
+            continue
+
         if n_points > rot_trans_max_points:
             keep = torch.randperm(n_points, device=xyz.device)[:rot_trans_max_points]
         else:
@@ -183,15 +225,32 @@ def compute_rot_trans_consistency_regularization(
 
         dmu_sel = dmu[keep]
         xyz_prev = xyz[keep] - dmu_sel
-        drot_sel = F.normalize(drot[keep], dim=-1)
+        drot_sel = F.normalize(drot[keep], dim=-1, eps=1e-8)
 
         # Convert quaternion residual into a local angular displacement vector.
         omega = quaternion_to_rotation_vector(drot_sel)
+        safe_mask = (
+            torch.isfinite(omega).all(dim=-1)
+            & torch.isfinite(dmu_sel).all(dim=-1)
+            & torch.isfinite(xyz_prev).all(dim=-1)
+        )
+        if not safe_mask.any():
+            continue
+        omega = omega[safe_mask]
+        dmu_sel = dmu_sel[safe_mask]
+        xyz_prev = xyz_prev[safe_mask]
+
         xyz_centered = xyz_prev - xyz_prev.mean(dim=0, keepdim=True)
         dmu_rigid = torch.cross(omega, xyz_centered, dim=-1)
 
         diff = dmu_sel - dmu_rigid
-        cur_loss = torch.sqrt((diff ** 2).sum(dim=-1) + rot_trans_eps ** 2).mean()
+        per_point = torch.sqrt((diff ** 2).sum(dim=-1) + rot_trans_eps ** 2)
+        per_point = per_point[torch.isfinite(per_point)]
+        if per_point.numel() == 0:
+            continue
+        cur_loss = per_point.mean()
+        if not torch.isfinite(cur_loss):
+            continue
         loss_sum = cur_loss if loss_sum is None else (loss_sum + cur_loss)
         valid += 1
 
@@ -583,7 +642,17 @@ def main(cfg, accelerator):
                     out["loss_rot_trans_consistency_contrib"] = (
                         loss_rot_trans_consistency_contrib.item()
                     )
-                
+
+                nonfinite_loss_flag = torch.tensor(
+                    float(not torch.isfinite(loss.detach())),
+                    device=loss.device,
+                )
+                nonfinite_loss_flag = accelerator.reduce(nonfinite_loss_flag, reduction="max")
+                if nonfinite_loss_flag.item() > 0:
+                    if accelerator.is_main_process:
+                        print(f"[WARN] skip step due to non-finite loss at epoch={epoch}, iter={i}")
+                    optimizer.zero_grad(set_to_none=True)
+                    continue
 
                 try:
                     accelerator.backward(loss)
